@@ -18,6 +18,7 @@
    [clojure.string :as string]
    [clojure-mcp.config :as config]
    [clojure-mcp.tool-system :as tool-system]
+   [clojure-mcp.tools.eval.deadline :as deadline]
    [clojure-mcp.tools.nrepl-ports.core :as ports]
    [clojure-mcp.tools.nrepl-ports.tool]
    [taoensso.timbre :as log]))
@@ -96,11 +97,20 @@
       (log/warn t "start-repl-hints probe threw; returning configured hints only")
       (vec configured-hints))))
 
+(def scan-deadline-ms
+  "The scan connects to every listening JVM port; bound it so a wedged
+   server can't hold up the error."
+  10000)
+
 (defn- port-scan
-  "The nREPL servers list_nrepl_ports sees from `dir`, or nil when the scan fails."
+  "The nREPL servers list_nrepl_ports sees from `dir`, or nil when the scan
+   fails or exceeds `scan-deadline-ms`."
   [dir]
   (try
-    (ports/discover-nrepl-ports dir)
+    (deadline/call-with-deadline
+     "nREPL port scan" scan-deadline-ms
+     #(ports/discover-nrepl-ports dir)
+     (constantly nil))
     (catch Exception e
       (log/warn e "nREPL port scan failed")
       nil)))
