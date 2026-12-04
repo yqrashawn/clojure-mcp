@@ -103,14 +103,14 @@
   10000)
 
 (defn- port-scan
-  "The nREPL servers list_nrepl_ports sees from `dir`, or nil when the scan
-   fails or exceeds `scan-deadline-ms`."
+  "The nREPL servers list_nrepl_ports sees from `dir`, ::timed-out when the
+   scan exceeds `scan-deadline-ms`, or nil when it fails."
   [dir]
   (try
     (deadline/call-with-deadline
      "nREPL port scan" scan-deadline-ms
      #(ports/discover-nrepl-ports dir)
-     (constantly nil))
+     (constantly ::timed-out))
     (catch Exception e
       (log/warn e "nREPL port scan failed")
       nil)))
@@ -122,9 +122,15 @@
    empty answer suggests a bare nREPL command, which would start a REPL
    without the project's aliases."
   [nrepl-client-map project-dir]
-  (let [found (port-scan project-dir)
+  (let [scanned (port-scan project-dir)
+        timed-out? (= ::timed-out scanned)
+        found (when-not timed-out? scanned)
         live (filter :valid found)
         scan (cond
+               timed-out? (str "The nREPL port scan did not finish within "
+                               (quot scan-deadline-ms 1000) "s: a listening JVM is not answering, "
+                               "which may be a wedged REPL. Run `list_nrepl_ports` to see what is "
+                               "running before starting another REPL.")
                (nil? found) nil
                (empty? live) "No nREPL servers are running."
                :else (string/join "\n" (:result (tool-system/format-results {:tool-type :list-nrepl-ports} found))))
@@ -138,7 +144,8 @@
                      "shadow-cljs.edn or project.clj: check its README for how it starts its REPL."))
         guidance (str "No nREPL was auto-discovered for working dir: " project-dir
                       " (no .nrepl-port there, and no `port` arg given). "
-                      (if (seq live)
+                      (cond
+                        (seq live)
                         (str "Pick a port from the running REPLs listed above and retry `clojure_eval` "
                              "with `port: <n>` (for ClojureScript, use `cljs_eval` against the shadow-cljs nREPL). "
                              "The listing groups by the directory that owns each REPL, and a port under "
@@ -148,6 +155,9 @@
                              "check that the answer is INSIDE this project."
                              "\n\nIf none of those belong to this project, no REPL is running for it yet: "
                              "start one and retry. ")
+                        timed-out?
+                        "If no REPL is running for this project, start one and retry. "
+                        :else
                         (str "No running REPL was found: start this project's REPL, then retry "
                              "(for ClojureScript, `cljs_eval` reads the shadow-cljs port file once it runs). "))
                       start)]

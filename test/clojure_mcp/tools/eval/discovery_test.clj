@@ -134,7 +134,10 @@
         (let [start (System/currentTimeMillis)
               text (string/join "\n" (map second (:outputs (discovery/no-nrepl-help client dir))))]
           (is (< (- (System/currentTimeMillis) start) 5000))
-          (is (string/includes? text "No running REPL was found") text))))))
+          (testing "a timed-out scan means a JVM is listening but stuck: don't claim nothing runs"
+            (is (string/includes? text "did not finish") text)
+            (is (string/includes? text "wedged") text)
+            (is (not (string/includes? text "No running REPL was found")) text)))))))
 
 (deftest start-repl-hint-config
   (testing "schema accepts a string or a vector, rejects blanks"
