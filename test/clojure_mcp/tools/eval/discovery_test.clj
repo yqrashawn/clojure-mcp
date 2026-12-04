@@ -6,6 +6,7 @@
   (:require [clojure.string :as string]
             [clojure.test :refer [deftest is testing]]
             [clojure-mcp.config :as config]
+            [clojure-mcp.config.schema :as schema]
             [clojure-mcp.tools.eval.discovery :as discovery]
             [clojure-mcp.tools.nrepl-ports.core :as ports])
   (:import (java.io File)
@@ -123,3 +124,27 @@
             (is (not (string/includes? text "Total: 0")) text)
             (is (string/includes? text "No running REPL was found") text)
             (is (string/includes? text "README") text)))))))
+
+(deftest no-nrepl-help-bounds-a-wedged-scan
+  (testing "the scan connects to every JVM port; one wedged server must not hold up the help"
+    (let [dir (tmp-project {})
+          client {::config/config {:nrepl-user-dir dir}}]
+      (with-redefs [discovery/scan-deadline-ms 200
+                    ports/discover-nrepl-ports (fn [_] (Thread/sleep 10000) [])]
+        (let [start (System/currentTimeMillis)
+              text (string/join "\n" (map second (:outputs (discovery/no-nrepl-help client dir))))]
+          (is (< (- (System/currentTimeMillis) start) 5000))
+          (testing "a timed-out scan says nothing about what runs: don't claim nothing does"
+            (is (string/includes? text "did not finish") text)
+            (is (string/includes? text "unknown") text)
+            (is (not (string/includes? text "No running REPL was found")) text)))))))
+
+(deftest start-repl-hint-config
+  (testing "schema accepts a string or a vector, rejects blanks"
+    (is (schema/valid? {:start-repl-hint "bb nrepl"}))
+    (is (schema/valid? {:start-repl-hint ["bb nrepl" "clj -M:nrepl"]}))
+    (is (not (schema/valid? {:start-repl-hint ""}))))
+  (testing "getter normalizes to a vector; unset is an empty vector"
+    (is (= ["x"] (config/get-start-repl-hints {::config/config {:start-repl-hint "x"}})))
+    (is (= ["a" "b"] (config/get-start-repl-hints {::config/config {:start-repl-hint ["a" "b"]}})))
+    (is (= [] (config/get-start-repl-hints {::config/config {}})))))
