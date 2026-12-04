@@ -128,9 +128,8 @@
         live (filter :valid found)
         scan (cond
                timed-out? (str "The nREPL port scan did not finish within "
-                               (quot scan-deadline-ms 1000) "s: a listening JVM is not answering, "
-                               "which may be a wedged REPL. Run `list_nrepl_ports` to see what is "
-                               "running before starting another REPL.")
+                               (quot scan-deadline-ms 1000) "s, so whether a REPL is already "
+                               "running is unknown.")
                (nil? found) nil
                (empty? live) "No nREPL servers are running."
                :else (string/join "\n" (:result (tool-system/format-results {:tool-type :list-nrepl-ports} found))))
