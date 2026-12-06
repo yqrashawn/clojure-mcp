@@ -1,0 +1,7 @@
+{:code "@(future (throw (ex-info \"boom in future\" {:k 1})))",
+ :before-outputs
+ [[:err
+   "Execution error (ExceptionInfo) at user/eval8882$fn (REPL:1).\nboom in future\n"]
+  [:err "class java.util.concurrent.ExecutionException"]],
+ :details-value
+ "\"{:chain [{:class \\\"java.util.concurrent.ExecutionException\\\", :message \\\"clojure.lang.ExceptionInfo: boom in future {:k 1}\\\"} {:class \\\"clojure.lang.ExceptionInfo\\\", :message \\\"boom in future\\\", :data-keys [\\\":k\\\"], :data-preview \\\"{:k 1}\\\"}], :frames [[\\\"user$eval8905$fn__8906\\\" \\\"invoke\\\" \\\"NO_SOURCE_FILE\\\" 1] [\\\"clojure.core$binding_conveyor_fn$fn__5844\\\" \\\"invoke\\\" \\\"core.clj\\\" 2047] [\\\"clojure.lang.AFn\\\" \\\"call\\\" \\\"AFn.java\\\" 18] [\\\"java.util.concurrent.FutureTask\\\" \\\"run\\\" \\\"FutureTask.java\\\" 328] [\\\"java.util.concurrent.ThreadPoolExecutor\\\" \\\"runWorker\\\" \\\"ThreadPoolExecutor.java\\\" 1090] [\\\"java.util.concurrent.ThreadPoolExecutor$Worker\\\" \\\"run\\\" \\\"ThreadPoolExecutor.java\\\" 614] [\\\"java.lang.Thread\\\" \\\"run\\\" \\\"Thread.java\\\" 1474]]}\""}

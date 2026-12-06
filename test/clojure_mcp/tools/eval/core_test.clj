@@ -4,6 +4,8 @@
    [clojure-mcp.tools.eval.core :as eval-core]
    [clojure-mcp.nrepl :as nrepl]
    [nrepl.server :as nrepl-server]
+   [clojure.edn :as edn]
+   [clojure.java.io :as io]
    [clojure.string :as str]))
 
 ;; Setup nREPL server for tests
@@ -215,3 +217,114 @@
       (is (false? (:error result)))
       (is (false? (:repaired result)))
       (is (some #(= [:value "3"] %) (:outputs result))))))
+
+;; Exception details. Fixtures in fixtures/*.edn were captured from a live
+;; nREPL: :before-outputs is the pre-feature output (the captured outputs minus
+;; the appended "Cause chain:" entry),
+;; :details-value is the raw reply to `eval-core/exception-details-code`.
+
+(defn- load-fixture [n]
+  (-> (str "clojure_mcp/tools/eval/fixtures/" n ".edn")
+      io/resource slurp edn/read-string))
+
+(defn- fixture-details [n]
+  (let [fx (load-fixture n)
+        data (eval-core/parse-exception-details (:details-value fx))]
+    {:fixture fx
+     :data data
+     :text (eval-core/format-exception-details data)}))
+
+(def ^:private machinery-re #"nrepl\.|Compiler\.eval|clojure\.main|java\.lang\.Thread|java\.util\.concurrent")
+
+(deftest exception-details-fixtures-test
+  (testing "raw traces really contain machinery frames, so the trimming assertions below can fail"
+    (doseq [n ["div-zero" "nested-ex-info" "future-throw"]]
+      (let [{:keys [data]} (fixture-details n)]
+        (is (some #(re-find machinery-re (str (first %))) (:frames data)) n))))
+
+  (testing "plain exception: root cause and a trace starting at the throwing frame"
+    (let [{:keys [text]} (fixture-details "div-zero")]
+      (is (str/includes? text "java.lang.ArithmeticException: Divide by zero (root cause)"))
+      (is (str/includes? text "clojure.lang.Numbers.divide"))
+      (is (str/includes? text "user/eval"))
+      (is (not (re-find machinery-re text)))))
+
+  (testing "nested ex-info: every cause with its ex-data, outermost first"
+    (let [{:keys [text]} (fixture-details "nested-ex-info")]
+      (is (< (.indexOf ^String text "outer failed")
+             (.indexOf ^String text "middle failed")
+             (.indexOf ^String text "Divide by zero")))
+      (is (str/includes? text "ex-data keys :step :payload"))
+      (is (str/includes? text "ex-data {:step :middle, :id 42}"))
+      (testing "long ex-data is previewed, not dumped"
+        (is (str/includes? text ":payload [0 1 2 3 4 5 6 7 8 9 ...]"))
+        (is (not (str/includes? text "99"))))
+      (is (not (re-find machinery-re text)))))
+
+  (testing "future: wrapper and real cause both listed, trace from the future body"
+    (let [{:keys [text]} (fixture-details "future-throw")]
+      (is (str/includes? text "1. java.util.concurrent.ExecutionException"))
+      (is (str/includes? text "2. clojure.lang.ExceptionInfo: boom in future (root cause)"))
+      (is (str/includes? text "user/eval"))
+      ;; the chain legitimately names ExecutionException; check the trace only
+      (is (not (re-find machinery-re (second (str/split text #"stack trace[^\n]*\n")))))))
+
+  (testing "compile error keeps the file/line text, and adds no machinery trace"
+    (let [{:keys [fixture text]} (fixture-details "unresolved-symbol")]
+      (is (str/includes? (str/join (map second (:before-outputs fixture)))
+                         "Syntax error compiling at (REPL:1:14)"))
+      (is (not-any? #(str/starts-with? (second %) "Cause chain:") (:before-outputs fixture)))
+      (is (str/includes? text "Unable to resolve symbol: undefined-sym-xyz"))
+      (is (str/includes? text ":clojure.error/line :clojure.error/column"))
+      (is (not (re-find machinery-re text))))))
+
+(deftest trim-frames-test
+  (testing "frames are capped, with the omitted count reported"
+    (let [frames (for [i (range 20)] ["my.app$f" "invoke" "app.clj" (inc i)])
+          {:keys [lines omitted]} (eval-core/trim-frames
+                                   (concat frames [["nrepl.SessionThread" "run" "SessionThread.java" 21]]))]
+      (is (= eval-core/max-trace-frames (count lines)))
+      (is (= (- 20 eval-core/max-trace-frames) omitted))
+      (is (not-any? #(str/includes? % "nrepl") lines))))
+  (testing "invoke/invokeStatic pairs collapse into one line"
+    (is (= ["my.app/f (app.clj:3)"]
+           (:lines (eval-core/trim-frames [["my.app$f" "invokeStatic" "app.clj" 3]
+                                           ["my.app$f" "invoke" "app.clj" 3]]))))))
+
+(deftest evaluate-code-exception-details-test
+  (testing "a live error gets the cause chain appended after the original err text"
+    (let [{:keys [outputs error]} (eval-core/evaluate-code
+                                   *nrepl-client*
+                                   {:code "(throw (ex-info \"top\" {:a 1} (RuntimeException. \"inner\")))"})
+          text (str/join "\n" (map second outputs))]
+      (is error)
+      (is (str/includes? text "Execution error"))
+      (is (str/includes? text "Cause chain:"))
+      (is (str/includes? text "1. clojure.lang.ExceptionInfo: top"))
+      (is (str/includes? text "2. java.lang.RuntimeException: inner (root cause)"))
+      (is (not (re-find machinery-re text)))))
+  (testing "success path output is unchanged"
+    (is (= {:outputs [[:value "3"] [:ns "user"]] :error false}
+           (eval-core/evaluate-code *nrepl-client* {:code "(+ 1 2)"})))))
+
+(deftest evaluate-code-exception-details-edge-cases-test
+  (testing "compile error: original file/line text stays first, chain is appended"
+    (let [{:keys [outputs]} (eval-core/evaluate-code *nrepl-client* {:code "(defn bad [] (+ 1 undefined-sym-xyz))"})
+          texts (mapv second outputs)]
+      (is (str/includes? (first texts) "Syntax error compiling at (REPL:"))
+      (is (str/starts-with? (peek texts) "Cause chain:"))))
+  (testing "chains longer than 10 name the real root cause and its trace"
+    (let [code "(let [mk (fn mk [n] (if (zero? n) (IllegalStateException. \"the real root\") (ex-info (str \"level \" n) {} (mk (dec n)))))] (throw (mk 12)))"
+          text (str/join "\n" (map second (:outputs (eval-core/evaluate-code *nrepl-client* {:code code}))))]
+      (is (str/includes? text "... 3 more causes"))
+      (is (str/includes? text "root cause: java.lang.IllegalStateException: the real root"))
+      (is (not (str/includes? text "10. clojure.lang.ExceptionInfo: level 3 (root cause)")))))
+  (testing "an infinite ex-data key cannot hang the details eval"
+    (let [code "(throw (ex-info \"inf\" {(range) 1}))"
+          {:keys [outputs]} (eval-core/evaluate-code *nrepl-client* {:code code :timeout_ms 10000})
+          text (str/join "\n" (map second outputs))]
+      (is (not (str/includes? text "timed out")))
+      (is (str/includes? text "Cause chain:"))))
+  (testing "sessions other than :default/:tools (e.g. :figwheel, may be cljs) get no details eval"
+    (let [{:keys [outputs]} (eval-core/evaluate-code *nrepl-client* {:code "(/ 1 0)" :session-type :figwheel})]
+      (is (not-any? #(str/starts-with? (second %) "Cause chain:") outputs)))))

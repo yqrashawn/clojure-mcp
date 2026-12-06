@@ -5,6 +5,7 @@
    [clojure-mcp.nrepl :as nrepl]
    [clojure-mcp.delimiter :as delimiter]
    [clojure-mcp.sexp.paren-utils :as paren-utils]
+   [clojure.edn :as edn]
    [clojure.string :as string]
    [taoensso.timbre :as log]))
 
@@ -80,6 +81,125 @@
     (or (paren-utils/parinfer-repair code) code)
     code))
 
+;; Exception details
+;; nREPL's :err text names only Clojure's "triaged" cause, so intermediate
+;; causes, their ex-data and the trace are lost. After an error we read `*e`
+;; in the same session and format its cause chain and a trimmed stack trace.
+
+(def exception-details-code
+  "Evaluated in the failed eval's session. Returns a string holding an EDN map
+   {:chain [{:class :message :data-keys :data-preview}] :omitted n :root {...} :frames [[class method file line]]}
+   or nil when `*e` is unset. :chain holds at most 10 causes; when the real
+   chain is longer, :omitted counts the rest and :root describes the real root
+   cause. :frames come from the real root cause. Printing is bounded so a huge
+   or infinite ex-data value cannot hang the eval."
+  "(when-let [e *e]
+     (let [bp (fn [x] (binding [*print-length* 10 *print-level* 3] (pr-str x)))]
+       (let [all (->> (iterate #(.getCause ^Throwable %) e) (take-while some?) (take 200) vec)
+             root (peek all)
+             trunc (fn [s n] (let [s (str s)] (if (< n (count s)) (str (subs s 0 n) \"...\") s)))
+             desc (fn [^Throwable t]
+                    (cond-> {:class (.getName (class t))
+                             :message (trunc (.getMessage t) 500)}
+                      (instance? clojure.lang.IExceptionInfo t)
+                      (assoc :data-keys (mapv #(trunc (bp %) 60) (keys (ex-data t)))
+                             :data-preview (trunc (bp (ex-data t)) 120))))]
+         (pr-str
+          (cond-> {:chain (mapv desc (take 10 all))
+                   :frames (mapv (fn [^StackTraceElement f]
+                                   [(.getClassName f) (.getMethodName f) (.getFileName f) (.getLineNumber f)])
+                                 (take 80 (.getStackTrace ^Throwable root)))}
+            (< 10 (count all)) (assoc :omitted (- (count all) 10) :root (desc root)))))))")
+
+(def ^:private machinery-prefixes
+  "Class-name prefixes of frames that are how evaluation happens, not what
+   happened: nREPL, the Clojure compiler/REPL loop, threads and executors."
+  ["nrepl." "clojure.lang.Compiler" "clojure.main" "clojure.core$eval"
+   "clojure.lang.RestFn" "clojure.lang.AFn" "clojure.lang.Var"
+   "clojure.core$apply" "clojure.core$binding_conveyor_fn"
+   "java.lang.Thread" "java.util.concurrent" "java.lang.reflect"
+   "jdk.internal.reflect" "sun.reflect"
+   "clojure.lang.LazySeq"])
+
+(def max-trace-frames 8)
+
+(defn- machinery-frame? [[class-name]]
+  (some #(string/starts-with? class-name %) machinery-prefixes))
+
+(defn- format-frame [[class-name method file line]]
+  (let [loc (when file (str file (when (pos? line) (str ":" line))))
+        fn-frame? (#{"invoke" "invokeStatic" "doInvoke" "invokePrim" "applyTo"} method)
+        sym (if fn-frame?
+              (string/replace (clojure.lang.Compiler/demunge class-name) #"--\d+$" "")
+              (str class-name "." method))]
+    (str sym (when loc (str " (" loc ")")))))
+
+(defn trim-frames
+  "Formats raw [class method file line] frames: drops machinery frames,
+   collapses the invoke/invokeStatic pair Clojure emits per call, and keeps at
+   most `max-trace-frames`. Returns {:lines [...] :omitted n}."
+  [frames]
+  (let [lines (->> frames
+                   (remove machinery-frame?)
+                   (map format-frame)
+                   (dedupe)
+                   vec)]
+    {:lines (subvec lines 0 (min max-trace-frames (count lines)))
+     :omitted (max 0 (- (count lines) max-trace-frames))}))
+
+(defn format-exception-details
+  "Formats the map returned by `exception-details-code` (already read as data)
+   as text: the cause chain with ex-data, then the trimmed root-cause trace.
+   Returns nil when there is nothing to show."
+  [{:keys [chain frames omitted root]}]
+  (when (seq chain)
+    (let [n (count chain)
+          chain-lines (map-indexed
+                       (fn [i {:keys [class message data-keys data-preview]}]
+                         (str "  " (inc i) ". " class ": " message
+                              (when (and (= i (dec n)) (not omitted)) " (root cause)")
+                              (when (seq data-keys)
+                                (str "\n     ex-data keys " (string/join " " data-keys)
+                                     "\n     ex-data " data-preview))))
+                       chain)
+          {:keys [lines] omitted-frames :omitted} (trim-frames frames)]
+      (str "Cause chain:\n" (string/join "\n" chain-lines)
+           (when omitted
+             (str "\n  ... " omitted " more causes\n  root cause: " (:class root) ": " (:message root)))
+           (when (seq lines)
+             (str "\nRoot cause stack trace (nREPL/eval frames removed):\n"
+                  (string/join "\n" (map #(str "  " %) lines))
+                  (when (pos? omitted-frames) (str "\n  ... " omitted-frames " more frames"))))))))
+
+(defn parse-exception-details
+  "Reads the `:value` string of `exception-details-code`'s eval. The value is
+   the printed form of a string holding EDN. Returns nil if it can't be read."
+  [value]
+  (try
+    (when-let [s (edn/read-string value)]
+      (edn/read-string s))
+    (catch Exception _ nil)))
+
+(defn- add-exception-details
+  "When the eval failed on a JVM Clojure nREPL, appends the exception details
+   read from `*e` to the outputs. Any failure here leaves the result as is."
+  [result nrepl-client conn session-id session-type]
+  (if-not (and (:error result)
+               ;; other session types (e.g. :figwheel) may be ClojureScript
+               (contains? #{nil :default :tools} session-type)
+               (contains? #{nil :clj} (nrepl/get-port-env-type nrepl-client)))
+    result
+    (try
+      (let [{:keys [responses]} (nrepl/eval-code* nrepl-client conn exception-details-code
+                                                  {:session-type session-type
+                                                   :session-id session-id})
+            details (some-> (some :value responses) parse-exception-details format-exception-details)]
+        (cond-> result
+          details (update :outputs conj [:err details])))
+      (catch Exception e
+        (log/debug e "Could not read exception details")
+        result))))
+
 (defn- process-responses [responses]
   (let [outputs (atom [])
         error-occurred (atom false)]
@@ -123,7 +243,8 @@
                                                                 {:session-type session-type
                                                                  :session-id session-id
                                                                  :eval-id eval-id})]
-                      (process-responses responses))
+                      (-> (process-responses responses)
+                          (add-exception-details nrepl-client conn session-id session-type)))
                     (catch Exception e
                       (log/error e "Error during nREPL eval")
                       {:outputs [[:err (str "Internal Error: " (.getMessage e))]] :error true})
