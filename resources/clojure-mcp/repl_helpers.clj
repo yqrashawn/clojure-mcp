@@ -94,28 +94,140 @@
     (println (str "Error: Spec not found: " spec)))
   nil)
 
-(defn find-symbols
-  "Find symbols matching the given pattern across all namespaces.
-   Pattern can be a string (for substring matching) or a regex pattern.
-   Matches against both namespace and symbol name in the format 'namespace/symbol'."
-  [pattern]
-  (let [match-fn (cond
-                   (instance? java.util.regex.Pattern pattern)
-                   #(re-find pattern %)
-                   :else
-                   #(str/includes? % (str pattern)))
+(def ^:private default-search-limit 50)
+(def ^:private default-outline-limit 200)
 
-        matches (sort (for [ns (all-ns)
-                            :let [ns-name (str (ns-name ns))]
-                            [sym-name] (ns-publics ns)
-                            :let [qualified-name (str ns-name "/" (name sym-name))]
-                            :when (match-fn qualified-name)]
-                        qualified-name))]
-    (println (str "Symbols matching '" pattern "':"))
-    (doseq [sym matches]
-      (println (str "  " sym)))
-    (println (str "\nTotal: " (count matches) " matches"))
-    nil))
+(defn- glob->pattern
+  "Case-insensitive pattern: text is literal except `*`, which matches any run."
+  [s]
+  (re-pattern (str "(?i)"
+                   (str/join ".*" (map #(java.util.regex.Pattern/quote %)
+                                       (str/split s #"\*" -1))))))
+
+(defn- stem
+  "Name without one conventional decoration: earmuffs, a leading `map->`, `->`
+   or `-`, or a trailing `?`, `!` or `*`."
+  [n]
+  (let [n (cond
+            (and (< 2 (count n)) (str/starts-with? n "*") (str/ends-with? n "*"))
+            (subs n 1 (dec (count n)))
+            (and (< 5 (count n)) (str/starts-with? n "map->")) (subs n 5)
+            (and (< 2 (count n)) (str/starts-with? n "->")) (subs n 2)
+            (and (< 1 (count n)) (str/starts-with? n "-")) (subs n 1)
+            :else n)]
+    (if (and (< 1 (count n)) (#{\? \! \*} (nth n (dec (count n)))))
+      (subs n 0 (dec (count n)))
+      n)))
+
+(defn- first-doc-line [doc]
+  (when doc (str/trim (first (str/split-lines (str/triml doc))))))
+
+(defn- bounded
+  "Takes at most `limit` of `xs` into a vector. When some are left out, says so
+   on stdout and records :total and :omitted in the result's metadata."
+  [xs limit]
+  (let [total (count xs)
+        shown (vec (take limit xs))
+        omitted (- total (count shown))]
+    (when (pos? omitted)
+      (println (str "... " omitted " more not shown (" total " total, showing "
+                    (count shown) "). Narrow the query or pass {:limit n}.")))
+    (with-meta shown {:total total :omitted omitted})))
+
+(defn- score-var
+  "Score for var named `nm` with docstring `doc`; nil when neither matches.
+   A name hit always outranks a docstring-only hit."
+  [q-str pat nm doc]
+  (let [lnm (str/lower-case nm)
+        lq (str/lower-case q-str)]
+    (cond
+      (= lnm lq) 100
+      (= (str/lower-case (stem nm)) lq) 90
+      (and (not (str/includes? q-str "*")) (str/starts-with? lnm lq)) 70
+      (re-find pat nm) 50
+      (and doc (re-find pat doc)) 10)))
+
+(defn search-vars
+  "Search public vars of all loaded namespaces by name and docstring.
+   Returns a vector of maps {:name 'ns/var :arglists .. :doc <first line> :score n},
+   best hits first (name hits outrank docstring-only hits), so it can be
+   `take`n or `filter`ed.
+
+   Query is spelled like Clojure names; `*` is a wildcard, case-insensitive:
+     \"join\"        vars whose name or docstring match
+     \"str/join\"    only in namespaces matching \"str\" (substring), vars matching \"join\"
+     \"some.ns/\"    every var of namespaces matching \"some.ns\"
+   A regex query is matched against the fully qualified name.
+
+   At most :limit results (default 50) are returned; when more matched, the
+   count left out is printed and kept in the result's metadata (:total, :omitted)."
+  ([query] (search-vars query nil))
+  ([query {:keys [limit] :or {limit default-search-limit}}]
+   (let [regex? (instance? java.util.regex.Pattern query)
+         q (str query)
+         slash (when-not (or regex? (= q "/")) (str/index-of q "/"))
+         ns-pat (when (and slash (pos? slash)) (glob->pattern (subs q 0 slash)))
+         name-q (if slash (subs q (inc slash)) q)
+         list-all? (and slash (str/blank? name-q))
+         name-pat (when-not (or regex? list-all?) (glob->pattern name-q))
+         results
+         (for [ns-obj (all-ns)
+               :let [ns-str (str (ns-name ns-obj))]
+               :when (or (not ns-pat) (re-find ns-pat ns-str))
+               [sym v] (ns-publics ns-obj)
+               :let [m (meta v)
+                     nm (name sym)
+                     qualified (str ns-str "/" nm)
+                     score (cond
+                             regex? (when (re-find query qualified) 50)
+                             list-all? 0
+                             :else (score-var name-q name-pat nm (:doc m)))]
+               :when score]
+           (cond-> {:name (symbol ns-str nm) :score score}
+             (:arglists m) (assoc :arglists (:arglists m))
+             (:doc m) (assoc :doc (first-doc-line (:doc m)))))]
+     (bounded (sort-by (juxt (comp - :score) (comp str :name)) results)
+              (or limit default-search-limit)))))
+
+(defn- dispatch-values [v]
+  (when (bound? v)
+    (let [x @v]
+      (when (instance? clojure.lang.MultiFn x)
+        (vec (sort-by str (keys (methods x))))))))
+
+(defn outline
+  "Outline of one namespace (symbol, string or Namespace): a vector of maps in
+   source order, one per var: {:name :arglists :line :private :macro :dynamic
+   :dispatches}. Flags appear only when true; :dispatches lists a multimethod's
+   dispatch values.
+
+   Options map:
+     :private? include private vars (default false)
+     :match    only vars whose name matches (string, `*` wildcard, case-insensitive)
+     :limit    at most this many vars (default 200); the number left out is
+               printed and kept in the result's metadata (:total, :omitted)"
+  ([ns-nm] (outline ns-nm nil))
+  ([ns-nm {:keys [private? match limit] :or {limit default-outline-limit}}]
+   (let [ns-obj (cond
+                  (instance? clojure.lang.Namespace ns-nm) ns-nm
+                  :else (or (find-ns (symbol ns-nm))
+                            (throw (ex-info (str "Namespace not found: " ns-nm)
+                                            {:namespace ns-nm}))))
+         pat (when match (glob->pattern (str match)))
+         vars (for [[_ v] (if private? (ns-interns ns-obj) (ns-publics ns-obj))
+                    :let [m (meta v)]
+                    :when (and (= ns-obj (:ns m))
+                               (or (not pat) (re-find pat (str (:name m)))))]
+                (let [dv (dispatch-values v)]
+                  (cond-> {:name (:name m)}
+                    (:arglists m) (assoc :arglists (:arglists m))
+                    (:line m) (assoc :line (:line m))
+                    (:private m) (assoc :private true)
+                    (:macro m) (assoc :macro true)
+                    (:dynamic m) (assoc :dynamic true)
+                    dv (assoc :dispatches dv))))]
+     (bounded (sort-by (juxt #(or (:line %) Long/MAX_VALUE) (comp str :name)) vars)
+              (or limit default-outline-limit)))))
 
 (defn complete
   "Find symbol completions for the given prefix.
@@ -169,7 +281,8 @@
   (println "  clj-mcp.repl-tools/doc-namespace     - Show documentation for a namespace")
   (println "  clj-mcp.repl-tools/source-symbol     - Show source code for symbol")
   (println "  clj-mcp.repl-tools/describe-spec     - Show detailed information about spec")
-  (println "  clj-mcp.repl-tools/find-symbols      - Find symbols matching pattern")
+  (println "  clj-mcp.repl-tools/search-vars       - Search vars by name and docstring (returns data)")
+  (println "  clj-mcp.repl-tools/outline           - Outline a namespace (returns data)")
   (println "  clj-mcp.repl-tools/complete          - Find completions for prefix")
   (println "  clj-mcp.repl-tools/help              - Show this help message")
   (println)
@@ -180,8 +293,8 @@
   (println "  (clj-mcp.repl-tools/doc-namespace 'clojure.repl) ; Show documentation for a namespace")
   (println "  (clj-mcp.repl-tools/source-symbol 'map)          ; Show source code for map")
   (println "  (clj-mcp.repl-tools/describe-spec :my/spec)      ; Show detailed information about a clojure spec")
-  (println "  (clj-mcp.repl-tools/find-symbols \"seq\")          ; Find symbols containing \"seq\" (namespace/symbol)")
-  (println "  (clj-mcp.repl-tools/find-symbols #\".*math.*\")    ; Find symbols matching regex pattern")
+  (println "  (clj-mcp.repl-tools/search-vars \"str/join\")    ; Scored search; \"some.ns/\" lists a namespace")
+  (println "  (clj-mcp.repl-tools/outline 'clojure.string {:private? true :match \"re*\"})")
   (println "  (clj-mcp.repl-tools/complete \"clojure.string/j\") ; Find completions for prefix")
   (println)
   (println "For convenience, you can require the namespace with an alias:")
