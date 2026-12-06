@@ -241,6 +241,17 @@
                                 :session session-id
                                 :nrepl.middleware.print/quota 16})))
 
+(defn- clone-session*
+  "Sends the nREPL `clone` op for session-id and returns the new session id.
+  Not `nrepl.core/new-session :clone`: its :clone argument is a session id
+  string in nREPL 1.3 but a map in 1.5+ (it runs select-keys on it), so a
+  string throws there, and the embedder's nREPL version wins on the classpath."
+  [client session-id]
+  (let [resp (first (nrepl/message client {:op "clone" :session session-id}))]
+    (or (:new-session resp)
+        (throw (IllegalStateException.
+                (str "Could not clone session " session-id "; response: " resp))))))
+
 (defn detach-session!
   "Stores a clone of session-id as session-type's session, so the next eval
   of that type does not queue behind the eval still running in session-id.
@@ -251,7 +262,7 @@
   [service session-type session-id]
   (let [conn (open-connection service 10000)]
     (try
-      (let [new-id (nrepl/new-session (:client conn) :clone session-id)]
+      (let [new-id (clone-session* (:client conn) session-id)]
         (when-let [ns-str (current-ns service session-type)]
           (eval-in-session* conn new-id (str "(clojure.core/in-ns '" ns-str ")")))
         (update-stored-session! service session-type new-id)
