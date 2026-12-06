@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- **Background eval**: on a Clojure JVM REPL, a `clojure_eval` still running after `timeout_ms` is no longer interrupted. The result names an eval id and other evals run meanwhile, in a session of their own. `clojure_eval` with `eval_id` waits for the result and its output, `cancel` interrupts it, and `(clj-mcp.repl-tools/evals)` lists running and kept evals.
+- **Results kept by id**: each `clojure_eval` result ends with `;; eval N`, and the eval's last value stays in the target JVM. `(clj-mcp.repl-tools/res N)` returns it, so a truncated result can be filtered without running the eval again. The 20 most recently used results are kept; an older id reports that it was evicted. Other REPLs (shadow-cljs, babashka) keep no results and interrupt at the timeout as before.
+
+### Fixed
+- **An eval sent right after a timed-out one could hang**: the timeout answered before nREPL had acted on the interrupt, and nREPL drops an eval queued on a session it is interrupting. The timeout now waits up to 2 s for the interrupt to land.
+
 ## [0.7.0] - 2026-12-03
 
 Makes `clojure_eval` harder to wedge and easier to recover with: calls against an unresponsive nREPL now give up instead of hanging, and when no nREPL port is found the error lists the running servers and how to start this project's REPL. Also fixes an out-of-memory hang in `clojure_edit_replace_sexp`.

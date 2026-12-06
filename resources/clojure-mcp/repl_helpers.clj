@@ -271,6 +271,107 @@
     (println (str "\nTotal: " (count matches) " matches"))
     nil))
 
+;; Eval results kept by id
+;;
+;; clojure_eval keeps each eval's last value here under the id its result
+;; shows, so a large value can be filtered with (res id) without re-running
+;; the eval. defonce: this file is loaded again by every MCP server that
+;; connects, and the kept results must survive that.
+(defonce ^:private eval-registry
+  (atom {:next-id 1 :tick 0 :entries (sorted-map)}))
+
+(def ^:private retained-limit
+  "How many settled evals are kept; the least recently used go first."
+  20)
+
+(defn- evict-settled
+  "Drops the least recently used settled entries over retained-limit.
+   Running evals are never dropped."
+  [{:keys [entries] :as registry}]
+  (let [settled (remove #(= :running (:status %)) (vals entries))
+        excess (- (count settled) retained-limit)]
+    (if (pos? excess)
+      (assoc registry :entries
+             (apply dissoc entries (map :id (take excess (sort-by :touched settled)))))
+      registry)))
+
+(defn -begin!
+  "Used by clojure_eval: registers an eval that has run for `ms` and still
+   runs, and returns its id."
+  [code ms]
+  (let [registry (swap! eval-registry
+                        (fn [{:keys [next-id] :as registry}]
+                          (-> registry
+                              (assoc :next-id (inc next-id) :begun next-id)
+                              (assoc-in [:entries next-id]
+                                        {:id next-id
+                                         :status :running
+                                         :code code
+                                         :started (- (System/currentTimeMillis) ms)}))))]
+    (:begun registry)))
+
+(defn -settle!
+  "Used by clojure_eval: records how eval `id` ended (status :done, :error or
+   :cancelled) and its value, under a new id when `id` is nil; `ms` is how
+   long it ran. Prints `eval-id:<id>` and returns nil."
+  [id status value code ms]
+  (let [now (System/currentTimeMillis)
+        registry (swap! eval-registry
+                        (fn [{:keys [next-id tick] :as registry}]
+                          (let [id (or id next-id)]
+                            (-> registry
+                                (assoc :next-id (max next-id (inc id))
+                                       :tick (inc tick)
+                                       :settled id)
+                                (update-in [:entries id]
+                                           #(merge {:code code :started (- now ms)}
+                                                   %
+                                                   {:id id
+                                                    :status status
+                                                    :value value
+                                                    :ended now
+                                                    :touched tick}))
+                                evict-settled))))]
+    (print (str "eval-id:" (:settled registry)))
+    nil))
+
+(defn res
+  "The value eval `id` returned, without running it again. For an eval that
+   threw, the exception it threw. Throws when the eval is still running, was
+   cancelled, or was evicted (only the most recently used settled results
+   are kept)."
+  [id]
+  (let [registry (swap! eval-registry
+                        (fn [{:keys [tick entries] :as registry}]
+                          (if (contains? entries id)
+                            (-> registry
+                                (assoc :tick (inc tick))
+                                (assoc-in [:entries id :touched] tick))
+                            registry)))
+        {:keys [status value] :as entry} (get-in registry [:entries id])
+        fail (fn [msg] (throw (ex-info msg {:eval-id id :status (or status :unknown)})))]
+    (cond
+      (and (nil? entry) (integer? id) (< 0 id (:next-id registry)))
+      (throw (ex-info (str "eval " id " was evicted: only the " retained-limit
+                           " most recently used settled results are kept. Run it again.")
+                      {:eval-id id :status :evicted}))
+      (nil? entry) (fail (str "No eval " (pr-str id) "."))
+      (= :running status) (fail (str "eval " id " is still running."))
+      (= :cancelled status) (fail (str "eval " id " was cancelled: it has no value."))
+      :else value)))
+
+(defn evals
+  "The evals that are running or whose result is kept, oldest first:
+   [{:id :status :ms :code}], :ms being how long it ran or has run."
+  []
+  (let [now (System/currentTimeMillis)]
+    (mapv (fn [{:keys [id status code started ended]}]
+            {:id id
+             :status status
+             :ms (- (or ended now) started)
+             :code code})
+          (vals (:entries @eval-registry)))))
+
 (defn help
   "Show help for REPL helper functions."
   []
@@ -284,6 +385,8 @@
   (println "  clj-mcp.repl-tools/search-vars       - Search vars by name and docstring (returns data)")
   (println "  clj-mcp.repl-tools/outline           - Outline a namespace (returns data)")
   (println "  clj-mcp.repl-tools/complete          - Find completions for prefix")
+  (println "  clj-mcp.repl-tools/res               - Value of an earlier eval, by its eval id")
+  (println "  clj-mcp.repl-tools/evals             - List running and kept evals")
   (println "  clj-mcp.repl-tools/help              - Show this help message")
   (println)
   (println "Usage Examples:")

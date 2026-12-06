@@ -41,36 +41,56 @@
   "Formats a single output entry.
    - :value entries show the result with => prefix
    - :ns entries show the divider with namespace and env-type
-   - :out/:err entries show raw text"
-  [[k v] env-type]
-  (string/trim-newline
-   (case k
-     :value (str "=> " v
-                 (when (<= nrepl/truncation-length (count v))
-                   " ... RESULT TRUNCATED"))
-     :ns (format-divider v env-type)
-     (str v))))
+   - :out/:err entries show raw text
+   A truncated value says where the whole value is: opts' :eval-id is the id
+   it is kept under, :not-retained? says this REPL keeps none."
+  ([entry env-type] (format-value entry env-type nil))
+  ([[k v] env-type {:keys [eval-id not-retained?]}]
+   (string/trim-newline
+    (case k
+      :value (str "=> " v
+                  (when (<= nrepl/truncation-length (count v))
+                    (cond
+                      eval-id
+                      (str " ... RESULT TRUNCATED: the full value is (clj-mcp.repl-tools/res " eval-id ")")
+                      not-retained?
+                      " ... RESULT TRUNCATED (not kept by id: only a Clojure JVM REPL keeps results)"
+                      :else " ... RESULT TRUNCATED")))
+      :ns (format-divider v env-type)
+      (str v)))))
 
 (defn format-eval-outputs
   "Formats a group of outputs (leading up to and including a value)."
-  [outputs env-type]
-  (->> outputs
-       (map #(format-value % env-type))
-       (string/join "\n")))
+  ([outputs env-type] (format-eval-outputs outputs env-type nil))
+  ([outputs env-type opts]
+   (->> outputs
+        (map #(format-value % env-type opts))
+        (string/join "\n"))))
 
 (defn partition-and-format-outputs
   "Formats all outputs, grouping by expression (each ending with :ns divider).
    Context map can include:
    - :env-type - the environment type keyword (:clj, :shadow, etc.)
    - :shadow-cljs-mode? - boolean for shadow-cljs CLJS mode status
+   - :eval-id - the id the eval's last value is kept under in the REPL
+   - :not-retained? - true when this REPL keeps no values by id
 
    For shadow-cljs, prepends a mode status message."
   ([outputs] (partition-and-format-outputs outputs nil))
-  ([outputs {:keys [env-type shadow-cljs-mode? show-shadow-message?]}]
+  ([outputs {:keys [env-type shadow-cljs-mode? show-shadow-message? eval-id not-retained?]}]
    (let [prefix (when (and (= env-type :shadow)
                            (not (false? show-shadow-message?)))
                   [(shadow-cljs-mode-message shadow-cljs-mode?)])
-         formatted (mapv #(format-eval-outputs % env-type) (partition-outputs outputs))]
+         groups (vec (partition-outputs outputs))
+         value-group? (fn [group] (some #(= :value (first %)) group))
+         ;; only the last value is the one kept under eval-id
+         kept (->> groups (keep-indexed #(when (value-group? %2) %1)) last)
+         formatted (vec (map-indexed
+                         (fn [i group]
+                           (format-eval-outputs group env-type
+                                                {:eval-id (when (= i kept) eval-id)
+                                                 :not-retained? not-retained?}))
+                         groups))]
      (if prefix
        (into prefix formatted)
        formatted))))
@@ -216,6 +236,125 @@
         (reset! error-occurred true)))
     {:outputs @outputs :error @error-occurred}))
 
+;; Background evals and retained results
+;;
+;; With :background? an eval that outlasts its timeout is left running in the
+;; target JVM, and every eval's last value is kept there by id, in the
+;; registry of clj-mcp.repl-tools (resources/clojure-mcp/repl_helpers.clj).
+
+(defonce ^{:doc "Evals this server left running, and their results once they
+  settle: [endpoint eval-id] -> {:fut :responses :conn :session-id
+  :nrepl-eval-id :started}."}
+  background-evals
+  (atom {}))
+
+(def ^:private settled-background-limit
+  "How many settled background evals this server keeps for reading by id."
+  20)
+
+(defn- code-preview [code]
+  (let [code (string/trim (str code))]
+    (if (< 120 (count code))
+      (str (subs code 0 120) "...")
+      code)))
+
+(defn- register-background!
+  [k entry]
+  (swap! background-evals
+         (fn [evals]
+           (let [settled (->> evals
+                              (filter #(realized? (:fut (val %))))
+                              (sort-by #(:started (val %))))
+                 excess (- (count settled) settled-background-limit)]
+             (assoc (apply dissoc evals (map key (take (max 0 excess) settled)))
+                    k entry)))))
+
+(defn- begin-eval!
+  "Registers a running eval in the target JVM and returns its id, or nil.
+   Runs in its own session: the eval's session is busy."
+  [nrepl-client code started]
+  (let [form (str "(clj-mcp.repl-tools/-begin! " (pr-str (code-preview code)) " "
+                  (- (System/currentTimeMillis) started) ")")
+        begin #(some->> (nrepl/eval-code nrepl-client form :session-type :eval-registry)
+                        (some :value)
+                        parse-long)]
+    (try
+      (or (begin)
+          ;; a restarted JVM has lost the helpers this server loaded once
+          (do (nrepl/load-repl-helpers nrepl-client :clj)
+              (begin)))
+      (catch Exception e
+        (log/warn e "Could not register a background eval")
+        nil))))
+
+(defn- interrupted? [responses]
+  (boolean (some #(some #{"interrupted"} (:status %)) responses)))
+
+(defn- settle-form
+  "A form that records, in the eval's own session, how the eval ended. It
+   leaves *1, *2 and *3 as the eval left them: the REPL shifts them once
+   more after this form, so the form shifts them back first and returns *1."
+  [id status value-expr code ms]
+  (str "(clojure.core/let [v clojure.core/*1]"
+       " (set! clojure.core/*1 clojure.core/*2)"
+       " (set! clojure.core/*2 clojure.core/*3)"
+       " (clojure.core/when-let [f (clojure.core/resolve 'clj-mcp.repl-tools/-settle!)]"
+       " (f " (pr-str id) " " status " " value-expr " " (pr-str (code-preview code)) " " ms "))"
+       " v)"))
+
+(defn- settle!
+  "Records the eval's end in the target JVM's registry and returns its id
+   (`id`, or a new one when `id` is nil), or nil when it could not."
+  [nrepl-client conn session-id id code started responses {:keys [outputs error]}]
+  (let [value? (some #(= :value (first %)) outputs)
+        [status value-expr] (cond
+                              (interrupted? responses) [:cancelled "nil"]
+                              error [:error "clojure.core/*e"]
+                              value? [:done "v"]
+                              :else [:done "nil"])]
+    ;; an eval that returned nothing and did not fail has nothing to keep
+    (when (or id value? (not= status :done))
+      (let [form (settle-form id status value-expr code (- (System/currentTimeMillis) started))
+            settle #(some->> (nrepl/eval-in-session* conn session-id form)
+                             (keep :out)
+                             (apply str)
+                             (re-find #"eval-id:(\d+)")
+                             second
+                             parse-long)]
+        (try
+          (or (settle)
+              (do (nrepl/load-repl-helpers nrepl-client :clj)
+                  (settle))
+              id)
+          (catch Exception e
+            (log/warn e "Could not record the eval's result")
+            id))))))
+
+(defn- running-result
+  "The result for an eval that is still running: its output so far and how
+   to reach it."
+  [id responses started]
+  {:outputs (conj (:outputs (process-responses responses))
+                  [:note (str ";; eval " id " still running after "
+                              (- (System/currentTimeMillis) started) "ms, not interrupted. "
+                              "clojure_eval with eval_id " id " waits for its result; "
+                              "add cancel true to interrupt it.")])
+   :error false
+   :eval-id id
+   :running true})
+
+(defn- interrupt-on-timeout [conn session-id eval-id fut timeout-ms why]
+  (nrepl/interrupt* conn session-id eval-id)
+  ;; Wait for the interrupt to land before answering: nREPL replaces the
+  ;; session's queue when it interrupts, and an eval sent to the session
+  ;; before that is dropped and never answered.
+  (when (= ::waiting (deref fut 2000 ::waiting))
+    (future-cancel fut))
+  {:outputs (cond-> [[:err (str "Eval timed out after " timeout-ms "ms.")]
+                     [:err "Perhaps, you had an infinite loop or an eval that ran too long."]]
+              why (conj [:err why]))
+   :error true})
+
 (defn evaluate-code
   "Evaluates Clojure code using the nREPL client.
    
@@ -224,11 +363,17 @@
    - opts: A map of options:
      - :code The Clojure code to evaluate as a string
      - :timeout_ms the timeout in milliseconds
+     - :background? for a Clojure JVM nREPL with clj-mcp.repl-tools loaded:
+       keep the eval's last value in the JVM under an id, and when the
+       timeout passes leave the eval running instead of interrupting it
    
    Returns:
-   - A map with :outputs (raw outputs), :error (boolean flag)"
+   - A map with :outputs (raw outputs), :error (boolean flag). With
+     :background? also :eval-id, :value-kept true when `res` of that id is
+     the eval's last value, and :running true when the eval outlasted the
+     timeout; `await-eval` reads such an eval later."
   [nrepl-client opts]
-  (let [{:keys [code timeout_ms session-type]} opts
+  (let [{:keys [code timeout_ms session-type background?]} opts
         timeout-ms (or timeout_ms 20000)
         form-str code
         session-type (or session-type :default)
@@ -237,14 +382,44 @@
     (try
       (let [session-id (nrepl/ensure-session nrepl-client conn session-type)
             eval-id (nrepl/new-eval-id)
+            started (System/currentTimeMillis)
+            responses (atom [])
+            ;; :foreground until the caller stops waiting (:background) or the
+            ;; eval ends first (:settling); whoever wins the swap decides
+            mode (atom :foreground)
+            ;; delivered once backgrounding is done: {:id :detached?} or nil
+            background (promise)
             fut (future
                   (try
-                    (let [{:keys [responses]} (nrepl/eval-code* nrepl-client conn form-str
-                                                                {:session-type session-type
-                                                                 :session-id session-id
-                                                                 :eval-id eval-id})]
-                      (-> (process-responses responses)
-                          (add-exception-details nrepl-client conn session-id session-type)))
+                    (nrepl/eval-code* nrepl-client conn form-str
+                                      {:session-type session-type
+                                       :session-id session-id
+                                       :eval-id eval-id
+                                       :on-response #(swap! responses conj %)})
+                    (let [responses @responses
+                          ;; read in the eval's own session, before that
+                          ;; session is closed; a cancelled eval has no
+                          ;; failure to explain
+                          result (cond-> (process-responses responses)
+                                   (not (interrupted? responses))
+                                   (add-exception-details nrepl-client conn session-id session-type))]
+                      (if-not background?
+                        result
+                        (let [{:keys [id detached?]}
+                              (when-not (compare-and-set! mode :foreground :settling)
+                                @background)
+                              id (settle! nrepl-client conn session-id id code started responses result)]
+                          ;; a detached session served only this eval
+                          (when detached?
+                            (nrepl/close-session* conn session-id))
+                          (cond-> result
+                            id (assoc :eval-id id)
+                            ;; `res id` is the value only for an eval that
+                            ;; returned: after a throw it is the exception
+                            (and id (not (:error result)) (not (interrupted? responses)))
+                            (assoc :value-kept true)
+                            (interrupted? responses)
+                            (update :outputs conj [:note ";; eval cancelled"])))))
                     (catch Exception e
                       (log/error e "Error during nREPL eval")
                       {:outputs [[:err (str "Internal Error: " (.getMessage e))]] :error true})
@@ -252,14 +427,42 @@
                       ;; The connection is closed after the eval thread completes.
                       (nrepl/close-connection conn))))
             res (deref fut timeout-ms :timeout)]
-        (if (= res :timeout)
-          (do
-            (nrepl/interrupt* conn session-id eval-id)
-            (future-cancel fut)
-            {:outputs [[:err (str "Eval timed out after " timeout-ms "ms.")]
-                       [:err "Perhaps, you had an infinite loop or an eval that ran too long."]]
-             :error true})
-          res))
+        (cond
+          (not= res :timeout) res
+
+          (not background?)
+          (interrupt-on-timeout conn session-id eval-id fut timeout-ms nil)
+
+          ;; the eval ended as the timeout passed and is recording its result
+          (not (compare-and-set! mode :foreground :background)) @fut
+
+          :else
+          (try
+            (if-let [id (begin-eval! nrepl-client code started)]
+              (let [detached? (try
+                                (nrepl/detach-session! nrepl-client session-type session-id)
+                                true
+                                (catch Exception e
+                                  (log/warn e "Could not give the next eval its own session")
+                                  false))]
+                (register-background! [(nrepl/endpoint nrepl-client) id]
+                                      {:fut fut
+                                       :responses responses
+                                       :conn conn
+                                       :session-id session-id
+                                       :nrepl-eval-id eval-id
+                                       :started started})
+                (deliver background {:id id :detached? detached?})
+                (running-result id @responses started))
+              (do
+                ;; first: the eval thread may already wait on the promise,
+                ;; and interrupt-on-timeout waits for that thread
+                (deliver background nil)
+                (interrupt-on-timeout conn session-id eval-id fut timeout-ms
+                                      "It could not be left running: clj-mcp.repl-tools did not answer.")))
+            (finally
+              ;; never leave the eval thread waiting on the promise
+              (deliver background nil)))))
       (catch Exception e
         ;; ensure the connection is closed if something failed before the future started
         (nrepl/close-connection conn)
@@ -271,6 +474,29 @@
                "thus we are unable to execute the bash command.")
           {:error-type :connection-error}
           e))))))
+
+(defn await-eval
+  "Reads a background eval by the id `evaluate-code` returned for it: waits
+   up to :timeout_ms for it to settle and returns its result, or its output
+   so far when it still runs. With :cancel it is interrupted first."
+  [nrepl-client {:keys [eval_id timeout_ms cancel]}]
+  (if-let [{:keys [fut responses conn session-id nrepl-eval-id started]}
+           (get @background-evals [(nrepl/endpoint nrepl-client) eval_id])]
+    (do
+      (when (and cancel (not (realized? fut)))
+        ;; nREPL answers an interrupt, and ends the interrupted eval, on the
+        ;; connection the interrupt came in on: it has to be the eval's own
+        (nrepl/interrupt* conn session-id nrepl-eval-id))
+      (let [res (deref fut (if cancel 5000 (or timeout_ms 20000)) :timeout)]
+        (cond
+          (not= res :timeout) res
+          cancel (update (running-result eval_id @responses started) :outputs conj
+                         [:note ";; interrupt sent, but the eval has not stopped yet"])
+          :else (running-result eval_id @responses started))))
+    {:outputs [[:err (str "No background eval " eval_id " on this REPL: only evals that outlasted "
+                          "their timeout are read by eval_id. For a finished eval's value, "
+                          "evaluate (clj-mcp.repl-tools/res " eval_id ").")]]
+     :error true}))
 
 (defn evaluate-with-repair
   "Evaluates Clojure code with automatic repair of delimiter errors.
