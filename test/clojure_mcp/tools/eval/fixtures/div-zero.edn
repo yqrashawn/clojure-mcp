@@ -1,9 +1,7 @@
 {:code "(/ 1 0)",
  :before-outputs
  [[:err
-   "Execution error (ArithmeticException) at user/eval8692 (REPL:1).\nDivide by zero\n"]
-  [:err "class java.lang.ArithmeticException"]
-  [:err
-   "Cause chain:\n  1. java.lang.ArithmeticException: Divide by zero (root cause)\nRoot cause stack trace (nREPL/eval frames removed):\n  clojure.lang.Numbers.divide (Numbers.java:190)\n  clojure.lang.Numbers.divide (Numbers.java:3915)\n  user/eval8692 (NO_SOURCE_FILE:1)"]],
+   "Execution error (ArithmeticException) at user/eval8699 (REPL:1).\nDivide by zero\n"]
+  [:err "class java.lang.ArithmeticException"]],
  :details-value
- "\"{:chain [{:class \\\"java.lang.ArithmeticException\\\", :message \\\"Divide by zero\\\"}], :frames [[\\\"clojure.lang.Numbers\\\" \\\"divide\\\" \\\"Numbers.java\\\" 190] [\\\"clojure.lang.Numbers\\\" \\\"divide\\\" \\\"Numbers.java\\\" 3915] [\\\"user$eval8712\\\" \\\"invokeStatic\\\" \\\"NO_SOURCE_FILE\\\" 1] [\\\"user$eval8712\\\" \\\"invoke\\\" \\\"NO_SOURCE_FILE\\\" 1] [\\\"clojure.lang.Compiler\\\" \\\"eval\\\" \\\"Compiler.java\\\" 7739] [\\\"nrepl.middleware.interruptible_eval$evaluator$run__1429$fn__1440\\\" \\\"invoke\\\" \\\"interruptible_eval.clj\\\" 106] [\\\"nrepl.middleware.interruptible_eval$evaluator$run__1429\\\" \\\"invoke\\\" \\\"interruptible_eval.clj\\\" 101] [\\\"nrepl.middleware.session$session_exec$session_loop__1513\\\" \\\"invoke\\\" \\\"session.clj\\\" 230] [\\\"nrepl.SessionThread\\\" \\\"run\\\" \\\"SessionThread.java\\\" 21]]}\""}
+ "\"{:chain [{:class \\\"java.lang.ArithmeticException\\\", :message \\\"Divide by zero\\\"}], :frames [[\\\"clojure.lang.Numbers\\\" \\\"divide\\\" \\\"Numbers.java\\\" 190] [\\\"clojure.lang.Numbers\\\" \\\"divide\\\" \\\"Numbers.java\\\" 3915] [\\\"user$eval8720\\\" \\\"invokeStatic\\\" \\\"NO_SOURCE_FILE\\\" 1] [\\\"user$eval8720\\\" \\\"invoke\\\" \\\"NO_SOURCE_FILE\\\" 1] [\\\"clojure.lang.Compiler\\\" \\\"eval\\\" \\\"Compiler.java\\\" 7739] [\\\"nrepl.middleware.interruptible_eval$evaluator$run__1429$fn__1440\\\" \\\"invoke\\\" \\\"interruptible_eval.clj\\\" 106] [\\\"nrepl.middleware.interruptible_eval$evaluator$run__1429\\\" \\\"invoke\\\" \\\"interruptible_eval.clj\\\" 101] [\\\"nrepl.middleware.session$session_exec$session_loop__1513\\\" \\\"invoke\\\" \\\"session.clj\\\" 230] [\\\"nrepl.SessionThread\\\" \\\"run\\\" \\\"SessionThread.java\\\" 21]]}\""}

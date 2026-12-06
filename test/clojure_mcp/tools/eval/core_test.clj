@@ -219,7 +219,8 @@
       (is (some #(= [:value "3"] %) (:outputs result))))))
 
 ;; Exception details. Fixtures in fixtures/*.edn were captured from a live
-;; nREPL: :before-outputs is what the agent saw before this feature,
+;; nREPL: :before-outputs is the pre-feature output (the captured outputs minus
+;; the appended "Cause chain:" entry),
 ;; :details-value is the raw reply to `eval-core/exception-details-code`.
 
 (defn- load-fixture [n]
@@ -272,6 +273,7 @@
     (let [{:keys [fixture text]} (fixture-details "unresolved-symbol")]
       (is (str/includes? (str/join (map second (:before-outputs fixture)))
                          "Syntax error compiling at (REPL:1:14)"))
+      (is (not-any? #(str/starts-with? (second %) "Cause chain:") (:before-outputs fixture)))
       (is (str/includes? text "Unable to resolve symbol: undefined-sym-xyz"))
       (is (str/includes? text ":clojure.error/line :clojure.error/column"))
       (is (not (re-find machinery-re text))))))
@@ -304,3 +306,25 @@
   (testing "success path output is unchanged"
     (is (= {:outputs [[:value "3"] [:ns "user"]] :error false}
            (eval-core/evaluate-code *nrepl-client* {:code "(+ 1 2)"})))))
+
+(deftest evaluate-code-exception-details-edge-cases-test
+  (testing "compile error: original file/line text stays first, chain is appended"
+    (let [{:keys [outputs]} (eval-core/evaluate-code *nrepl-client* {:code "(defn bad [] (+ 1 undefined-sym-xyz))"})
+          texts (mapv second outputs)]
+      (is (str/includes? (first texts) "Syntax error compiling at (REPL:"))
+      (is (str/starts-with? (peek texts) "Cause chain:"))))
+  (testing "chains longer than 10 name the real root cause and its trace"
+    (let [code "(let [mk (fn mk [n] (if (zero? n) (IllegalStateException. \"the real root\") (ex-info (str \"level \" n) {} (mk (dec n)))))] (throw (mk 12)))"
+          text (str/join "\n" (map second (:outputs (eval-core/evaluate-code *nrepl-client* {:code code}))))]
+      (is (str/includes? text "... 3 more causes"))
+      (is (str/includes? text "root cause: java.lang.IllegalStateException: the real root"))
+      (is (not (str/includes? text "10. clojure.lang.ExceptionInfo: level 3 (root cause)")))))
+  (testing "an infinite ex-data key cannot hang the details eval"
+    (let [code "(throw (ex-info \"inf\" {(range) 1}))"
+          {:keys [outputs]} (eval-core/evaluate-code *nrepl-client* {:code code :timeout_ms 10000})
+          text (str/join "\n" (map second outputs))]
+      (is (not (str/includes? text "timed out")))
+      (is (str/includes? text "Cause chain:"))))
+  (testing "sessions other than :default/:tools (e.g. :figwheel, may be cljs) get no details eval"
+    (let [{:keys [outputs]} (eval-core/evaluate-code *nrepl-client* {:code "(/ 1 0)" :session-type :figwheel})]
+      (is (not-any? #(str/starts-with? (second %) "Cause chain:") outputs)))))
