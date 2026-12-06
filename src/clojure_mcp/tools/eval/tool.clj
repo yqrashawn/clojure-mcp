@@ -50,7 +50,8 @@ Namespace/Symbol inspection functions:
   clj-mcp.repl-tools/list-vars         - List all vars in namespace
   clj-mcp.repl-tools/doc-symbol        - Show documentation for symbol
   clj-mcp.repl-tools/source-symbol     - Show source code for symbol
-  clj-mcp.repl-tools/find-symbols      - Find symbols matching pattern
+  clj-mcp.repl-tools/search-vars       - Search vars by name and docstring; returns scored data
+  clj-mcp.repl-tools/outline           - Outline a namespace (arglists, line, flags); returns data
   clj-mcp.repl-tools/complete          - Find completions for prefix
   clj-mcp.repl-tools/help              - Show this help message
 
@@ -59,7 +60,8 @@ Examples:
   (clj-mcp.repl-tools/list-vars 'clojure.string)   ; List functions in clojure.string
   (clj-mcp.repl-tools/doc-symbol 'map)             ; Show documentation for map
   (clj-mcp.repl-tools/source-symbol 'map)          ; Show source code for map
-  (clj-mcp.repl-tools/find-symbols \"seq\")          ; Find symbols containing \"seq\"
+  (take 5 (clj-mcp.repl-tools/search-vars \"str/join\")) ; \"ns-part/name-part\" scopes; \"some.ns/\" lists a ns
+  (clj-mcp.repl-tools/outline 'clojure.string {:private? true :match \"re*\"}) ; options :private? :match :limit
   (clj-mcp.repl-tools/complete \"clojure.string/j\") ; Find completions for prefix")
 
 (defmethod tool-system/tool-schema ::clojure-eval [_]
