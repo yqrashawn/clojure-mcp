@@ -165,8 +165,10 @@
 
 (defn eval-code*
   "Low-level eval helper that executes using an existing connection map.
-  Returns a map containing the responses plus the session/id used."
-  [service {:keys [client]} code {:keys [session-type session-id eval-id] :as _opts}]
+  Returns a map containing the responses plus the session/id used.
+  `:on-response`, when given, is called with each response as it arrives,
+  so a caller can read an eval's output while it still runs."
+  [service {:keys [client]} code {:keys [session-type session-id eval-id on-response] :as _opts}]
   (let [session-type (or session-type :default)
         session-id (or session-id (ensure-session! client service session-type))
         eval-id (or eval-id (new-eval-id))
@@ -176,11 +178,15 @@
              :id eval-id
              :nrepl.middleware.print/print "nrepl.util.print/pprint"
              :nrepl.middleware.print/quota truncation-length}
-        responses (doall (nrepl/message client msg))]
-    ;; Update current-ns if present in any response
-    (doseq [resp responses]
-      (when-let [new-ns (:ns resp)]
-        (update-current-ns! service session-type new-ns)))
+        responses (doall (cond->> (nrepl/message client msg)
+                           on-response (map (fn [resp] (on-response resp) resp))))]
+    ;; Update current-ns if present in any response. Not for an eval whose
+    ;; session was detached while it ran: session-type has another session
+    ;; by then, and this eval's namespace says nothing about that one.
+    (when (= session-id (get-stored-session service session-type))
+      (doseq [resp responses]
+        (when-let [new-ns (:ns resp)]
+          (update-current-ns! service session-type new-ns))))
     {:responses responses
      :session-id session-id
      :eval-id eval-id
@@ -224,6 +230,39 @@
       (interrupt* conn session-id eval-id)
       (finally
         (close-connection conn)))))
+
+(defn eval-in-session*
+  "Evaluates code in session-id over an existing connection and returns the
+  responses. For the tool's own bookkeeping forms: the value is printed with
+  a tiny quota and the tracked current ns is left alone."
+  [{:keys [client]} session-id code]
+  (doall (nrepl/message client {:op "eval"
+                                :code code
+                                :session session-id
+                                :nrepl.middleware.print/quota 16})))
+
+(defn detach-session!
+  "Stores a clone of session-id as session-type's session, so the next eval
+  of that type does not queue behind the eval still running in session-id.
+  nREPL starts a clone in `user` with fresh *1 *2 *3 *e, so the clone is
+  moved to the namespace the last finished eval of session-type left.
+  Uses its own connection: the caller's is busy reading the running eval.
+  Returns the new session id."
+  [service session-type session-id]
+  (let [conn (open-connection service 10000)]
+    (try
+      (let [new-id (nrepl/new-session (:client conn) :clone session-id)]
+        (when-let [ns-str (current-ns service session-type)]
+          (eval-in-session* conn new-id (str "(clojure.core/in-ns '" ns-str ")")))
+        (update-stored-session! service session-type new-id)
+        new-id)
+      (finally
+        (close-connection conn)))))
+
+(defn close-session*
+  "Closes session-id over an existing connection."
+  [{:keys [client]} session-id]
+  (dorun (nrepl/message client {:op "close" :session session-id})))
 
 (defn describe
   "Returns the nREPL server's description, synchronously."

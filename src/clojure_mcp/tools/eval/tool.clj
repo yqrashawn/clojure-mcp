@@ -33,7 +33,9 @@ This tool is intended to execute Clojure code. This is very helpful for verifyin
 
 If you send multiple expressions they will all be evaluated individually and their output will be clearly partitioned.
 
-If the returned value is too long it will be truncated.
+RESULTS BY ID: on a Clojure JVM REPL a result ends with `;; eval N`, and the eval's last value is kept in that JVM. A long value is printed truncated; evaluate e.g. `(count (clj-mcp.repl-tools/res N))` to work on the whole value without running the eval again (for an eval that threw, `res` returns the exception, and the result shows its cause chain). The 20 most recently used results are kept; `res` on an older id says it was evicted.
+
+LONG EVALS: an eval still running after `timeout_ms` is not interrupted. The result says `eval N still running` and other evals work meanwhile. Call again with `eval_id` N (no `code`) to wait up to `timeout_ms` for its result and output, add `cancel` true to interrupt it, and evaluate `(clj-mcp.repl-tools/evals)` to list running and kept evals. Other REPLs (shadow-cljs, babashka ...) keep no results and interrupt an eval at its timeout.
 
 IMPORTANT: When using `require` to reload namespaces ALWAYS use `:reload` to ensure you get the latest version of files.
 
@@ -53,6 +55,8 @@ Namespace/Symbol inspection functions:
   clj-mcp.repl-tools/search-vars       - Search vars by name and docstring; returns scored data
   clj-mcp.repl-tools/outline           - Outline a namespace (arglists, line, flags); returns data
   clj-mcp.repl-tools/complete          - Find completions for prefix
+  clj-mcp.repl-tools/res               - Value of an earlier eval, by its eval id
+  clj-mcp.repl-tools/evals             - List running and kept evals
   clj-mcp.repl-tools/help              - Show this help message
 
 Examples:
@@ -67,19 +71,32 @@ Examples:
 (defmethod tool-system/tool-schema ::clojure-eval [_]
   {:type :object
    :properties {:code {:type :string
-                       :description "The Clojure code to evaluate."}
+                       :description "The Clojure code to evaluate. Required unless eval_id is given."}
                 :timeout_ms {:type :integer
-                             :description "Optional timeout in milliseconds for evaluation."}
+                             :description "Optional time to wait for the result, in milliseconds (default 20000). On a Clojure JVM REPL the eval keeps running past it."}
+                :eval_id {:type :integer
+                          :description "Instead of code: the id of an eval that is still running, to wait for its result."}
+                :cancel {:type :boolean
+                         :description "With eval_id: interrupt that eval."}
                 :port {:type :integer
                        :description "Optional nREPL port to evaluate on. If not specified, uses the default port. Useful for evaluating on different nREPL servers (e.g., ClojureScript via shadow-cljs)."}
                 :socket {:type :string
                          :description "Optional path of an nREPL's Unix domain socket to evaluate on (an nREPL started with :socket, e.g. `zgh serve --nrepl-socket`), instead of a port. Not with `port`."}}
-   :required [:code]})
+   :required []})
 
 (defmethod tool-system/validate-inputs ::clojure-eval [{:keys [nrepl-client-atom]} inputs]
-  (let [{:keys [code timeout_ms port socket]} inputs]
-    (when-not code
+  (let [{:keys [code timeout_ms port socket eval_id cancel]} inputs]
+    (when-not (or code eval_id)
       (throw (ex-info (str "Missing required parameter: code " (pr-str inputs))
+                      {:inputs inputs})))
+    (when (and code eval_id)
+      (throw (ex-info (str "Pass code or eval_id, not both " (pr-str inputs))
+                      {:inputs inputs})))
+    (when (and eval_id (not (pos-int? eval_id)))
+      (throw (ex-info (str "Error parameter must be positive integer: eval_id " (pr-str inputs))
+                      {:inputs inputs})))
+    (when (and cancel (not eval_id))
+      (throw (ex-info (str "cancel needs eval_id " (pr-str inputs))
                       {:inputs inputs})))
     (when (and timeout_ms (not (number? timeout_ms)))
       (throw (ex-info (str "Error parameter must be number: timeout_ms " (pr-str inputs))
@@ -105,7 +122,7 @@ Examples:
         (assoc inputs :port effective-port)))))
 
 (defmethod tool-system/execute-tool ::clojure-eval [{:keys [nrepl-client-atom timeout session-type deadline-grace-ms]}
-                                                    {:keys [timeout_ms port socket] :as inputs}]
+                                                    {:keys [timeout_ms port socket eval_id] :as inputs}]
   ;; port is already resolved by validate-inputs; a socket needs none
   (let [base-client @nrepl-client-atom
         session-type (or session-type :default)
@@ -126,14 +143,29 @@ Examples:
                  ;; Check CLJS mode for shadow-cljs (skip probe if message disabled)
                  cljs-mode? (when (and (= env-type :shadow) show-shadow-msg?)
                               (nrepl/shadow-cljs-mode? client session-type))
+                 ;; Only a Clojure JVM holds the result registry, so only
+                 ;; there are results kept and long evals left running
+                 clj? (= env-type :clj)
+                 inputs (cond-> inputs
+                          (nil? timeout_ms) (assoc :timeout_ms timeout))
                  ;; Execute the eval
-                 eval-result (core/evaluate-with-repair client (cond-> inputs
-                                                                 session-type (assoc :session-type session-type)
-                                                                 (nil? timeout_ms) (assoc :timeout_ms timeout)))]
+                 eval-result (cond
+                               (and eval_id clj?)
+                               (core/await-eval client inputs)
+
+                               eval_id
+                               {:outputs [[:err "eval_id works only on a Clojure JVM REPL: this REPL interrupts an eval at its timeout."]]
+                                :error true}
+
+                               :else
+                               (core/evaluate-with-repair client (cond-> inputs
+                                                                   session-type (assoc :session-type session-type)
+                                                                   clj? (assoc :background? true))))]
              ;; Add context to result for formatting
              (assoc eval-result :context {:env-type env-type
                                           :shadow-cljs-mode? cljs-mode?
-                                          :show-shadow-message? show-shadow-msg?}))
+                                          :show-shadow-message? show-shadow-msg?
+                                          :not-retained? (not clj?)}))
            (catch java.net.ConnectException e
              {:outputs [[:err (format "Failed to connect to nREPL server on %s: %s. Ensure an nREPL server is running there."
                                       where (.getMessage e))]]
@@ -150,12 +182,21 @@ Examples:
               :error true
               :context nil})))))))
 
-(defmethod tool-system/format-results ::clojure-eval [_ {:keys [outputs error repaired context] :as _eval-result}]
+(defmethod tool-system/format-results ::clojure-eval [_ {:keys [outputs error repaired context eval-id value-kept running] :as _eval-result}]
   ;; The core implementation returns :outputs, :error, :repaired, and :context
   ;; Pass context to formatting for namespace/env-type display in dividers
-  {:result (core/partition-and-format-outputs outputs context)
-   :error error
-   :repaired repaired})
+  (let [result (core/partition-and-format-outputs outputs (cond-> context
+                                                            ;; a truncated value points at `res`
+                                                            ;; only when `res` returns that value
+                                                            (and eval-id value-kept) (assoc :eval-id eval-id)))
+        ;; a still-running result names its id itself
+        id-line (when (and eval-id (not running)) (str ";; eval " eval-id))]
+    {:result (cond
+               (nil? id-line) result
+               (empty? result) [id-line]
+               :else (update result (dec (count result)) str "\n" id-line))
+     :error error
+     :repaired repaired}))
 
 ;; Backward compatibility function that returns the registration map
 (defn eval-code
