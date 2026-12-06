@@ -108,3 +108,12 @@
   (let [{:keys [result]} (call 'outline 'clojure.string {:match "join"})]
     (is (= '[join] (mapv :name result)))
     (is (pos? (:line (first result))))))
+
+(deftest edge-cases-test
+  (testing "a query of just / finds the division var instead of listing everything"
+    (let [{:keys [result]} (call 'search-vars "/")]
+      (is (= 'clojure.core// (:name (first result))))
+      (is (< (count result) 51))))
+  (testing "an explicit nil limit uses the default instead of throwing"
+    (is (seq (:result (call 'search-vars "rhtest.alpha/" {:limit nil}))))
+    (is (seq (:result (call 'outline 'rhtest.alpha {:limit nil}))))))

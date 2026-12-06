@@ -165,7 +165,7 @@
   ([query {:keys [limit] :or {limit default-search-limit}}]
    (let [regex? (instance? java.util.regex.Pattern query)
          q (str query)
-         slash (when-not regex? (str/index-of q "/"))
+         slash (when-not (or regex? (= q "/")) (str/index-of q "/"))
          ns-pat (when (and slash (pos? slash)) (glob->pattern (subs q 0 slash)))
          name-q (if slash (subs q (inc slash)) q)
          list-all? (and slash (str/blank? name-q))
@@ -186,7 +186,8 @@
            (cond-> {:name (symbol ns-str nm) :score score}
              (:arglists m) (assoc :arglists (:arglists m))
              (:doc m) (assoc :doc (first-doc-line (:doc m)))))]
-     (bounded (sort-by (juxt (comp - :score) (comp str :name)) results) limit))))
+     (bounded (sort-by (juxt (comp - :score) (comp str :name)) results)
+              (or limit default-search-limit)))))
 
 (defn- dispatch-values [v]
   (when (bound? v)
@@ -225,7 +226,8 @@
                     (:macro m) (assoc :macro true)
                     (:dynamic m) (assoc :dynamic true)
                     dv (assoc :dispatches dv))))]
-     (bounded (sort-by (juxt #(or (:line %) Long/MAX_VALUE) (comp str :name)) vars) limit))))
+     (bounded (sort-by (juxt #(or (:line %) Long/MAX_VALUE) (comp str :name)) vars)
+              (or limit default-outline-limit)))))
 
 (defn complete
   "Find symbol completions for the given prefix.
